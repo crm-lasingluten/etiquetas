@@ -7,6 +7,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Oswald:wght@300;400;500;600;700&family=Work+Sans:wght@300;400;500&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 <style>
   :root{
     --white:#FFFFFF; --paper:#F7F6F3; --ink:#14110F;
@@ -69,6 +70,20 @@
 
   .progress-bar{height:4px;background:var(--line);border-radius:2px;overflow:hidden;margin-top:8px;display:none;}
   .progress-bar .fill{height:100%;background:var(--accent);width:30%;transition:width .2s;}
+
+  .rm-grid{display:flex;gap:14px;flex-wrap:wrap;}
+  .rm-grid .rm-field{flex:1;min-width:160px;}
+  .rm-field{margin-bottom:12px;}
+  .rm-field label{font-size:11px;color:var(--gray);font-family:'Oswald',sans-serif;text-transform:uppercase;letter-spacing:.05em;display:block;margin-bottom:5px;}
+  .rm-field input[type=text]{margin-bottom:0;}
+  .rm-field textarea, #rmPanel select, #rmPanel input[type=date]{width:100%;padding:9px 11px;border:1px solid var(--line);border-radius:3px;font-family:'Work Sans',sans-serif;font-size:13px;background:#fff;}
+  .rm-field textarea{resize:vertical;}
+  .rm-mini{padding:5px 10px;font-size:11px;margin-top:5px;}
+  .rm-prev{height:110px;display:flex;align-items:center;justify-content:center;background:var(--paper);border-radius:4px;margin-bottom:6px;font-size:12px;color:var(--gray);}
+  .rm-prev img{max-width:100%;max-height:100px;}
+  .rm-tabs{display:flex;gap:6px;margin:6px 0 14px;border-bottom:1px solid var(--line);}
+  .rm-tabs button{background:none;border:none;border-bottom:2px solid transparent;padding:8px 14px;cursor:pointer;font-family:'Oswald',sans-serif;font-size:12px;}
+  .rm-tabs button.active{border-color:var(--accent);color:var(--accent);}
 </style>
 </head>
 <body>
@@ -110,8 +125,11 @@
         <div id="prodList" class="prod-list"></div>
       </div>
 
-      <div class="panel" id="panelDerecho">
-        <div class="empty-hint">Elegí o escribí un producto a la izquierda para ver y subir sus etiquetas.</div>
+      <div style="min-width:0;">
+        <div class="panel" id="rmPanel" style="display:none;margin-bottom:22px;"></div>
+        <div class="panel" id="panelDerecho">
+          <div class="empty-hint">Elegí o escribí un producto a la izquierda para ver y subir sus etiquetas.</div>
+        </div>
       </div>
     </div>
   </div>
@@ -207,6 +225,7 @@ function renderPills(){
 function selectBrand(key){
   CURRENT_BRAND = key;
   SELECTED_PRODUCT = null;
+  rmCerrar();
   document.documentElement.style.setProperty('--accent', BRANDS[key].color);
   document.documentElement.style.setProperty('--accent-dim', BRANDS[key].dim);
   renderPills();
@@ -295,6 +314,7 @@ function usarNombreCliente(){
 function selectProduct(p){
   SELECTED_PRODUCT = p;
   if(BRANDS[CURRENT_BRAND].source==='table') renderProdList(); else renderClienteList();
+  if(CURRENT_BRAND==='rietmann') rmAbrir();
   renderDetalle();
 }
 
@@ -422,6 +442,314 @@ async function eliminarEtiqueta(id){
     if(BRANDS[CURRENT_BRAND].source==='table') renderProdList(); else renderClienteList();
   }catch(e){
     showMsg("Error al eliminar: "+e.message, "err");
+  }
+}
+
+// ============================================================
+// Etiquetas de saco de Rietmann Ibérica (premezclas): datos en
+// rietmann_etiquetas, logo y QR en el bucket 'etiquetas', PDF en ES o EN.
+// Caducidad y lote cambian en cada tirada: se escriben al imprimir y no se guardan.
+// ============================================================
+const RM_TABLE = "rietmann_etiquetas";
+const RM_DEFAULTS = {
+  titulo: "RIETMANN IBERICA",
+  eslogan: "10 AÑOS A TU LADO", eslogan_en: "10 YEARS BY YOUR SIDE",
+  uso: "Exclusivamente para uso profesional. Manténgase en un lugar fresco y seco.",
+  uso_en: "For professional use only. Store in a cool, dry place.",
+  fabricado_por: "Comunidad Europea", fabricado_por_en: "European Community",
+  distribuido_por: "Rietmann Iberica\n08907 Hospitalet de Ll. • Barcelona (España)\nTel. +34 931 592 650 • info@rietmanniberica.com\nwww.rietmanniberica.es",
+  distribuido_por_en: "Rietmann Iberica\n08907 Hospitalet de Ll. • Barcelona (Spain)\nTel. +34 931 592 650 • info@rietmanniberica.com\nwww.rietmanniberica.es",
+  tamano: "a5"
+};
+const RM_FIELDS = ["titulo","contenido","tamano","eslogan","ingredientes","uso","fabricado_por","distribuido_por",
+  "eslogan_en","ingredientes_en","uso_en","fabricado_por_en","distribuido_por_en"];
+const RM_TXT = {
+  es: { cad:"Consumo preferente antes de:", lote:"Lote Nº:", art:"Artículo Nº:", ing:"Ingredientes:", cont:"Contenido:", fab:"Fabricado por:", dis:"Distribuido por:" },
+  en: { cad:"Best before:", lote:"Lot No.:", art:"Article No.:", ing:"Ingredients:", cont:"Content:", fab:"Manufactured by:", dis:"Distributed by:" }
+};
+let RM_IMG = { logo_path:null, qr_path:null };
+
+function rmEl(id){ return document.getElementById("rm-"+id); }
+function rmImgUrl(path){ return `${SUPABASE_URL}/storage/v1/object/public/${BUCKET}/${path}`; }
+
+function rmCerrar(){
+  const p = document.getElementById("rmPanel");
+  p.style.display = "none"; p.innerHTML = "";
+}
+
+function rmFormHTML(){
+  const area = (id,label,rows,bold) => `<div class="rm-field"><label for="rm-${id}">${label}</label>
+    <textarea id="rm-${id}" rows="${rows}"></textarea>
+    ${bold?`<button type="button" class="btn secondary rm-mini" onclick="rmNegrita('${id}')"><b>N</b>&nbsp;Negrita (alérgenos)</button>`:''}</div>`;
+  const text = (id,label,ph) => `<div class="rm-field"><label for="rm-${id}">${label}</label><input type="text" id="rm-${id}" placeholder="${ph||''}"></div>`;
+  const idioma = s => text("eslogan"+s,"Eslogan") + area("ingredientes"+s,"Ingredientes",6,true) + area("uso"+s,"Uso y conservación",2)
+    + area("fabricado_por"+s,"Fabricado por",1) + area("distribuido_por"+s,"Distribuido por",4);
+  const imagen = (campo,label) => `<div class="rm-field"><label for="rm-file-${campo}">${label}</label>
+    <div class="rm-prev" id="rm-prev-${campo}"></div>
+    <input type="file" id="rm-file-${campo}" accept="image/*" onchange="rmSubirImagen('${campo}',this)">
+    <button type="button" class="btn secondary rm-mini" onclick="rmPonerImagen('${campo}',null)">Quitar</button></div>`;
+  return `
+    <h3>Etiqueta de saco · PDF</h3>
+    <div id="rm-aviso" class="empty-hint" style="padding:0 0 12px;"></div>
+    <div class="rm-grid">${imagen("logo_path","Logo del producto")}${imagen("qr_path","Código QR")}</div>
+    <div class="rm-grid">${text("titulo","Título")}${text("contenido","Contenido","Ej: 25 kg")}
+      <div class="rm-field"><label for="rm-tamano">Tamaño</label><select id="rm-tamano"><option value="a5">A5 (148 × 210 mm)</option><option value="a4">A4 (210 × 297 mm)</option></select></div>
+    </div>
+    <div class="rm-tabs">
+      <button type="button" class="active" id="rm-tab-es" onclick="rmTab('es')">Español</button>
+      <button type="button" id="rm-tab-en" onclick="rmTab('en')">English</button>
+    </div>
+    <div id="rm-lang-es">${idioma("")}</div>
+    <div id="rm-lang-en" style="display:none;">${idioma("_en")}</div>
+    <button class="btn" id="rm-guardar" onclick="rmGuardar()">Guardar datos</button>
+    <div class="add-form">
+      <div class="field"><label for="rm-cad">Consumo preferente</label><input type="date" id="rm-cad"></div>
+      <div class="field"><label for="rm-lote">Lote Nº</label><input type="text" id="rm-lote" style="margin-bottom:0;"></div>
+      <div class="field"><label for="rm-idioma">Idioma</label><select id="rm-idioma"><option value="es">Español</option><option value="en">English</option></select></div>
+      <button class="btn secondary" onclick="rmGenerar('ver')">Ver / imprimir</button>
+      <button class="btn" onclick="rmGenerar('descargar')">⬇ Descargar PDF</button>
+    </div>`;
+}
+
+function rmTab(l){
+  ["es","en"].forEach(x=>{
+    rmEl("lang-"+x).style.display = x===l ? "block" : "none";
+    rmEl("tab-"+x).classList.toggle("active", x===l);
+  });
+  rmEl("idioma").value = l;
+}
+
+async function rmAbrir(){
+  const prod = SELECTED_PRODUCT;
+  const panel = document.getElementById("rmPanel");
+  panel.style.display = "block";
+  panel.innerHTML = `<div class="empty-hint">Cargando datos de la etiqueta...</div>`;
+  try{
+    const [guardadas, specs] = await Promise.all([
+      sbGet(`${RM_TABLE}?producto_id=eq.${prod.ref_id}`),
+      sbGet(`product_specs?id=eq.${prod.ref_id}&select=ingredientes,ingredientes_en,embalaje`)
+    ]);
+    if(SELECTED_PRODUCT !== prod) return; // cambió de producto mientras cargaba
+    let d = guardadas[0];
+    const nueva = !d;
+    if(nueva){
+      const s = specs[0] || {};
+      const kg = (s.embalaje||"").match(/(\d+(?:[.,]\d+)?)\s*kg/i);
+      d = { ...RM_DEFAULTS, ingredientes:s.ingredientes, ingredientes_en:s.ingredientes_en, contenido: kg ? kg[1]+" kg" : "" };
+    }
+    panel.innerHTML = rmFormHTML();
+    panel.querySelector("h3").textContent = `Etiqueta de saco · PDF — ${prod.codigo} ${prod.nombre}`;
+    RM_FIELDS.forEach(f=>{ rmEl(f).value = d[f] || ""; });
+    rmPonerImagen("logo_path", d.logo_path || null);
+    rmPonerImagen("qr_path", d.qr_path || null);
+    rmEl("aviso").textContent = nueva
+      ? "Todavía sin guardar. Los ingredientes vienen de la ficha técnica: revisalos y agregá los porcentajes si hacen falta."
+      : "Última modificación: " + new Date(d.updated_at).toLocaleString("es-ES");
+  }catch(e){
+    if(SELECTED_PRODUCT !== prod) return;
+    panel.innerHTML = `<div class="empty-hint"></div>`;
+    panel.firstChild.textContent = "Error cargando los datos de la etiqueta: " + e.message;
+  }
+}
+
+function rmPonerImagen(campo, path){
+  RM_IMG[campo] = path;
+  const prev = rmEl("prev-"+campo);
+  prev.textContent = path ? "" : "Sin imagen";
+  if(path){ const i = new Image(); i.src = rmImgUrl(path); i.alt = ""; prev.appendChild(i); }
+  else rmEl("file-"+campo).value = "";
+}
+
+async function rmSubirImagen(campo, input){
+  const file = input.files[0];
+  if(!file) return;
+  if(!file.type.startsWith("image/")){ input.value=""; showMsg("Solo se permiten imágenes (PNG, JPG...).", "err"); return; }
+  const prod = SELECTED_PRODUCT;
+  const ext = sanitizeSegment(file.name.split(".").pop()).toLowerCase();
+  const path = `rietmann/${sanitizeSegment(prod.codigo||prod.nombre)}/${campo==="qr_path"?"qr":"logo"}_${Date.now()}.${ext}`;
+  rmEl("prev-"+campo).textContent = "Subiendo...";
+  rmEl("guardar").disabled = true;
+  try{
+    const r = await fetch(`${SUPABASE_URL}/storage/v1/object/${BUCKET}/${path}`, {
+      method:"POST",
+      headers:{ "apikey":SUPABASE_ANON_KEY, "Authorization":"Bearer "+SUPABASE_ANON_KEY, ...tokenHeader(), "Content-Type":file.type },
+      body:file
+    });
+    if(!r.ok) throw new Error(await r.text());
+    if(SELECTED_PRODUCT !== prod) return;
+    rmPonerImagen(campo, path);
+    showMsg("Imagen subida. Recordá guardar los datos.");
+  }catch(e){
+    if(SELECTED_PRODUCT !== prod) return;
+    rmPonerImagen(campo, RM_IMG[campo]);
+    input.value = "";
+    showMsg("Error subiendo la imagen: "+e.message, "err");
+  }finally{
+    if(SELECTED_PRODUCT === prod && rmEl("guardar")) rmEl("guardar").disabled = false;
+  }
+}
+
+function rmNegrita(id){
+  const t = rmEl(id), a = t.selectionStart, b = t.selectionEnd;
+  t.focus();
+  if(a===b){ showMsg("Seleccioná primero el texto que va en negrita.", "err"); return; }
+  t.setRangeText("**"+t.value.slice(a,b)+"**", a, b, "select");
+}
+
+function rmLeerForm(){
+  const d = {};
+  RM_FIELDS.forEach(f=>{ d[f] = rmEl(f).value.trim() || null; });
+  return { ...d, ...RM_IMG };
+}
+
+async function rmGuardar(){
+  const prod = SELECTED_PRODUCT;
+  const btn = rmEl("guardar");
+  btn.disabled = true;
+  try{
+    const r = await fetch(`${SUPABASE_URL}/rest/v1/${RM_TABLE}?on_conflict=producto_id`, {
+      method:"POST",
+      headers:{ ...headers, "Prefer":"return=representation,resolution=merge-duplicates" },
+      body: JSON.stringify({ producto_id:prod.ref_id, articulo_no:prod.codigo||null, producto_nombre:prod.nombre,
+        ...rmLeerForm(), updated_at:new Date().toISOString() })
+    });
+    if(!r.ok) throw new Error(await r.text());
+    showMsg("Datos de la etiqueta guardados.");
+    if(SELECTED_PRODUCT === prod) rmEl("aviso").textContent = "Guardado: " + new Date().toLocaleString("es-ES");
+  }catch(e){
+    showMsg("Error guardando: "+e.message, "err");
+  }finally{ btn.disabled = false; }
+}
+
+// Pasa cualquier imagen (PNG, JPG, WebP, SVG) a PNG para jsPDF
+function rmCargarImagen(path){
+  if(!path) return Promise.resolve(null);
+  return new Promise((ok,mal)=>{
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onerror = () => mal(new Error("No se pudo cargar una de las imágenes."));
+    img.onload = () => {
+      const w = img.naturalWidth || 800, h = img.naturalHeight || 800;
+      const k = Math.min(1, 1400/Math.max(w,h));
+      const c = document.createElement("canvas");
+      c.width = Math.round(w*k); c.height = Math.round(h*k);
+      c.getContext("2d").drawImage(img,0,0,c.width,c.height);
+      ok({ data:c.toDataURL("image/png"), w:c.width, h:c.height });
+    };
+    img.src = rmImgUrl(path);
+  });
+}
+
+// "**texto**" = negrita. Devuelve líneas de palabras ya medidas.
+function rmLineas(doc, texto, size, ancho){
+  const palabras = [];
+  let pegada = false;
+  texto.replace(/\s+/g," ").split("**").forEach((trozo,i)=>{
+    trozo.split(/( )/).forEach(t=>{
+      if(t===" ") pegada = false;
+      else if(t){ palabras.push({ t, b:i%2===1, pegada }); pegada = true; }
+    });
+  });
+  doc.setFontSize(size);
+  const medir = (t,b) => { doc.setFont("helvetica", b?"bold":"normal"); return doc.getTextWidth(t); };
+  const esp = medir(" ", false);
+  // une los trozos sin espacio entre ellos para no partirlos entre líneas
+  const grupos = [];
+  palabras.forEach(p=>{
+    p.w = medir(p.t,p.b);
+    if(p.pegada && grupos.length){ const g = grupos[grupos.length-1]; g.w += p.w; g.p.push(p); }
+    else grupos.push({ w:p.w, p:[p] });
+  });
+  const lineas = []; let x = Infinity;
+  grupos.forEach(g=>{
+    if(x + g.w > ancho){ lineas.push([]); x = 0; }
+    let gx = x;
+    g.p.forEach(p=>{ lineas[lineas.length-1].push({ ...p, x:gx }); gx += p.w; });
+    x = gx + esp;
+  });
+  return lineas;
+}
+
+// Diseño sobre base A5 (148 × 210 mm); en A4 se amplía todo en proporción.
+function rmConstruirPDF(d, lang, tirada, logo, qr){
+  const T = RM_TXT[lang], s = lang==="en" ? "_en" : "";
+  const doc = new window.jspdf.jsPDF({ orientation:"portrait", unit:"mm", format:d.tamano||"a5", compress:true });
+  const k = doc.internal.pageSize.getWidth()/148, W = 148, H = 210, L = 11, R = W-11, PT = 0.3528;
+  const txt = (t,x,y,size,b,align) => {
+    doc.setFont("helvetica", b?"bold":"normal"); doc.setFontSize(size*k);
+    doc.text(t, x*k, y*k, { align:align||"left" });
+  };
+  const cabe = (t,size,b,ancho) => { // reduce la letra hasta que el texto entra en una línea
+    doc.setFont("helvetica", b?"bold":"normal"); doc.setFontSize(size);
+    return Math.min(size, size*ancho/doc.getTextWidth(t));
+  };
+  const partir = (t,size,ancho) => { doc.setFont("helvetica","normal"); doc.setFontSize(size); return doc.splitTextToSize(t||"", ancho); };
+
+  let y = 14;
+  [[T.cad,tirada.cad],[T.lote,tirada.lote],[T.art,tirada.art]].forEach(([a,b])=>{ txt(a,L,y,10,true); txt(b,R,y,10,true,"right"); y += 4.6; });
+
+  // Pie (anclado abajo)
+  const pieAncho = qr ? 88 : R-L;
+  const pie = [];
+  if(d["fabricado_por"+s]) pie.push(T.fab, ...partir(d["fabricado_por"+s],9,pieAncho));
+  if(d["distribuido_por"+s]) pie.push(T.dis, ...partir(d["distribuido_por"+s],9,pieAncho));
+  const pieY = H-11-(pie.length-1)*4.5;
+  pie.forEach((l,i)=> txt(l,L,pieY+i*4.5,9,false));
+  if(qr){
+    const q = 30, e = Math.min(q/qr.w, q/qr.h);
+    doc.addImage(qr.data,"PNG",(R-qr.w*e)*k,(H-10-qr.h*e)*k,qr.w*e*k,qr.h*e*k,undefined,"FAST");
+  }
+  const pieTop = Math.min(pieY-4, qr ? H-42 : H);
+
+  const uso = d["uso"+s] ? partir(d["uso"+s],9.5,R-L) : [];
+  const ingTxt = "**"+T.ing+"** "+(d["ingredientes"+s]||"");
+  const bajo = 12 + 9 + uso.length*4.4 + 3;     // contenido + uso
+  // Busca la letra y el logo más grandes con los que entran los ingredientes
+  let plan = null;
+  for(const size of [8.5,8,7.5,7]){
+    const lineas = rmLineas(doc, ingTxt, size, R-L), alto = size*PT*1.2;
+    for(const logoH of [58,52,46,40,34,28]){
+      const fin = 30+logoH+32+lineas.length*alto+bajo;
+      if(fin <= pieTop){ plan = { size, lineas, alto, logoH }; break; }
+    }
+    if(plan) break;
+  }
+  if(!plan) throw new Error("El texto no entra en la etiqueta. Acortá los ingredientes o los datos del pie.");
+
+  if(logo){
+    const e = Math.min(80/logo.w, plan.logoH/logo.h);
+    doc.addImage(logo.data,"PNG",(W-logo.w*e)/2*k,(30+(plan.logoH-logo.h*e)/2)*k,logo.w*e*k,logo.h*e*k,undefined,"FAST");
+  }
+  y = 30+plan.logoH;
+  if(d.titulo) txt(d.titulo,W/2,y+13,cabe(d.titulo,30,true,R-L),true,"center");
+  if(d["eslogan"+s]) txt(d["eslogan"+s],W/2,y+23,cabe(d["eslogan"+s],21,false,R-L),false,"center");
+  y += 32;
+  plan.lineas.forEach(l=>{ l.forEach(p=> txt(p.t,L+p.x,y,plan.size,p.b)); y += plan.alto; });
+  y += 9;
+  if(d.contenido){ txt(T.cont,L,y,10.5,true); txt(d.contenido,L+32,y+0.6,cabe(d.contenido,22,true,R-L-32),true); }
+  y += 9;
+  uso.forEach(l=>{ txt(l,L,y,9.5,false); y += 4.4; });
+  return doc;
+}
+
+async function rmGenerar(modo){
+  const prod = SELECTED_PRODUCT, lang = rmEl("idioma").value, d = rmLeerForm();
+  const cad = rmEl("cad").value, lote = rmEl("lote").value.trim();
+  if(!cad || !lote){ showMsg("Completá la fecha de consumo preferente y el lote.", "err"); return; }
+  if(!d[lang==="en"?"ingredientes_en":"ingredientes"]){ showMsg("Faltan los ingredientes en "+(lang==="en"?"inglés.":"español."), "err"); return; }
+  const faltan = [!d.logo_path&&"el logo", !d.qr_path&&"el QR", !d.contenido&&"el contenido"].filter(Boolean);
+  const ventana = modo==="ver" ? window.open("","_blank") : null; // antes del await, o el navegador la bloquea
+  try{
+    const [logo,qr] = await Promise.all([rmCargarImagen(d.logo_path), rmCargarImagen(d.qr_path)]);
+    const doc = rmConstruirPDF(d, lang, { cad:cad.split("-").reverse().join("."), lote, art:prod.codigo||"" }, logo, qr);
+    const nombre = `Etiqueta_${sanitizeSegment(prod.codigo||prod.nombre)}_${sanitizeSegment(lote)}_${lang.toUpperCase()}.pdf`;
+    if(ventana) ventana.location.href = doc.output("bloburl");
+    else doc.save(nombre);
+    if(faltan.length) showMsg("PDF generado, pero le falta "+faltan.join(", ")+".", "err");
+    else showMsg("PDF generado.");
+  }catch(e){
+    if(ventana) ventana.close();
+    showMsg("Error generando el PDF: "+e.message, "err");
   }
 }
 
